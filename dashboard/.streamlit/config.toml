@@ -1,0 +1,22 @@
+[theme]
+base = "dark"
+primaryColor = "#333333"
+backgroundColor = "#000000"
+secondaryBackgroundColor = "#0A0A0A"
+textColor = "#FAFAFA"
+font = "sans serif"
+
+[server]
+headless = true
+port = 8501
+address = "0.0.0.0"
+enableCORS = false
+enableXsrfProtection = true
+
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = false
+showSidebarNavigation = false
+toolbarMode = "minimal"

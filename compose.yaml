@@ -1,0 +1,174 @@
+name: weather-pipeline
+x-airflow-common: &airflow-common
+  image: weather-airflow:2.10.4-local
+  build:
+    context: .
+    dockerfile: Dockerfile
+  user: "50000:0"
+  environment: &airflow-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: python /opt/project/orchestration/metadata_url.py
+    POSTGRES_USER: ${POSTGRES_USER:-airflow}
+    POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    POSTGRES_DB: ${POSTGRES_DB:-airflow}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:-}
+    AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_WEBSERVER_SECRET_KEY:-weather-local-demo-only}
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'false'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: utc
+    AIRFLOW__API__AUTH_BACKENDS: airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session
+    AIRFLOW_ADMIN_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-admin}
+    AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}
+    AIRFLOW_ADMIN_FIRSTNAME: ${AIRFLOW_ADMIN_FIRSTNAME:-Weather}
+    AIRFLOW_ADMIN_LASTNAME: ${AIRFLOW_ADMIN_LASTNAME:-Admin}
+    AIRFLOW_ADMIN_EMAIL: ${AIRFLOW_ADMIN_EMAIL:-admin@example.invalid}
+    WEATHER_PROJECT_ROOT: /opt/project
+    WEATHER_PYTHON: /opt/project_venv/bin/python
+    DB_AUTH: sql
+    DB_SERVER: mssql
+    DB_PORT: '1433'
+    DB_NAME: WeatherDataWarehouse
+    DB_DRIVER: ODBC Driver 18 for SQL Server
+    DB_USER: sa
+    DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+    DB_ENCRYPT: 'yes'
+    DB_TRUST_SERVER_CERTIFICATE: ${DB_TRUST_SERVER_CERTIFICATE:-yes}
+  volumes:
+    - airflow_logs:/opt/airflow/logs
+    - weather_data:/opt/project/data
+  depends_on: &airflow-deps
+    postgres:
+      condition: service_healthy
+    mssql-init:
+      condition: service_completed_successfully
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-airflow}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-airflow}
+    volumes:
+      - postgres_db_volume:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    restart: unless-stopped
+
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      ACCEPT_EULA: 'Y'
+      MSSQL_SA_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      MSSQL_PID: Express
+    ports:
+      - '127.0.0.1:${MSSQL_PORT:-1434}:1433'
+    volumes:
+      - mssql_data:/var/opt/mssql
+    healthcheck:
+      test: [CMD-SHELL, 'sqlcmd=/opt/mssql-tools18/bin/sqlcmd; if [ ! -x "$$sqlcmd" ]; then sqlcmd=/opt/mssql-tools/bin/sqlcmd; fi; SQLCMDPASSWORD="$${MSSQL_SA_PASSWORD}" "$$sqlcmd" -S localhost -U sa -C -b -l 5 -Q "SELECT 1"']
+      interval: 10s
+      timeout: 8s
+      retries: 30
+      start_period: 30s
+    restart: unless-stopped
+
+  mssql-init:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    environment:
+      SQLCMDPASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      DASHBOARD_DB_USER: ${DASHBOARD_DB_USER:-weather_dashboard_ro}
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:-}
+    volumes:
+      - ./database/sql:/setup/database:ro
+      - ./analytics/analytics.sql:/setup/analytics.sql:ro
+      - ./orchestration/init_mssql.sh:/setup/init_mssql.sh:ro
+    entrypoint: [/bin/bash, /setup/init_mssql.sh]
+    depends_on:
+      mssql:
+        condition: service_healthy
+    restart: 'no'
+
+  airflow-init:
+    <<: *airflow-common
+    command: [bash, -ec, 'airflow db migrate && python /opt/project/orchestration/init_airflow.py']
+    restart: 'no'
+
+  airflow-webserver:
+    <<: *airflow-common
+    command: webserver
+    ports:
+      - '127.0.0.1:${AIRFLOW_PORT:-8080}:8080'
+    depends_on:
+      <<: *airflow-deps
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, curl, --fail, 'http://localhost:8080/health']
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      <<: *airflow-deps
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD-SHELL, 'airflow jobs check --job-type SchedulerJob --hostname "$${HOSTNAME}"']
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+
+  dashboard:
+    image: weather-dashboard:local
+    build:
+      context: .
+      dockerfile: dashboard/Dockerfile
+    environment:
+      DB_AUTH: sql
+      DB_SERVER: mssql
+      DB_PORT: '1433'
+      DB_NAME: WeatherDataWarehouse
+      DB_DRIVER: ODBC Driver 18 for SQL Server
+      DB_USER: sa
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
+      DASHBOARD_DB_USER: ${DASHBOARD_DB_USER:-weather_dashboard_ro}
+      DASHBOARD_DB_PASSWORD: ${DASHBOARD_DB_PASSWORD:-}
+      DB_ENCRYPT: 'yes'
+      DB_TRUST_SERVER_CERTIFICATE: ${DB_TRUST_SERVER_CERTIFICATE:-yes}
+      DASHBOARD_CACHE_TTL_SECONDS: ${DASHBOARD_CACHE_TTL_SECONDS:-300}
+      AIRFLOW_API_URL: http://airflow-webserver:8080
+      AIRFLOW_PUBLIC_URL: http://localhost:${AIRFLOW_PORT:-8080}
+      AIRFLOW_DAG_ID: weather_pipeline_dag
+      AIRFLOW_API_USERNAME: ${AIRFLOW_ADMIN_USERNAME:-admin}
+      AIRFLOW_API_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:?Set AIRFLOW_ADMIN_PASSWORD in .env}
+    ports:
+      - '127.0.0.1:${DASHBOARD_PORT:-8501}:8501'
+    depends_on:
+      mssql:
+        condition: service_healthy
+      mssql-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, 'http://localhost:8501/_stcore/health']
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 25s
+    restart: unless-stopped
+
+volumes:
+  postgres_db_volume:
+  mssql_data:
+  weather_data:
+  airflow_logs:

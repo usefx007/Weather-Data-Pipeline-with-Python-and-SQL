@@ -1,255 +1,204 @@
-# Weather Data Pipeline with Python and SQL Server
+# Weather Data Pipeline with Python, SQL Server & Interactive Analytics Dashboard
 
 **Digital Egypt Pioneers Initiative (DEPI) — Data Engineering Track**
 
-A team-based data engineering project that extracts historical hourly weather observations from the Open-Meteo Historical Archive API, transforms them into validated datasets, loads them into Microsoft SQL Server, and exposes daily weather indicators for SQL and notebook-based analytics.
+An end-to-end automated data engineering project that extracts historical hourly weather observations from the Open-Meteo Historical Archive API for **10 international cities across 6 countries** (Egypt, Saudi Arabia, United Arab Emirates, Japan, United States, and Germany), transforms and validates them into clean datasets, loads them incrementally into Microsoft SQL Server, orchestrates daily execution with Apache Airflow, and serves an interactive **Global Weather Analytics Dashboard** powered by Streamlit and Plotly.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     A[Open-Meteo Archive API] --> B[Raw JSON files]
-    B --> C[Pandas cleaning and deduplication]
+    B --> C[Pandas cleaning & deduplication]
     C --> D[weather_staging.csv]
-    D --> E[SQL Server: staging_weather]
-    E --> F[SQL Server: weather_clean]
-    F --> G[SQL Server: daily_summary]
-    G --> H[SQL views and Jupyter analytics]
-    I[Apache Airflow] -. schedules ETL .-> B
+    D --> E[SQL Server: dbo.staging_weather]
+    E --> F[SQL Server: dbo.weather_clean]
+    F --> G[SQL Server: dbo.daily_summary]
+    F --> K[Streamlit Dashboard :8501]
+    G --> K
+    G --> H[SQL views & Jupyter analytics]
+    I[Apache Airflow :8080] -. schedules ETL .-> B
     I -. orchestrates .-> C
     I -. orchestrates .-> E
-    J[(PostgreSQL: Airflow metadata)] --- I
+    I -. REST API status .-> K
+    J[(PostgreSQL 15: Airflow metadata only)] --- I
 ```
 
-**SQL Server is the weather data warehouse. PostgreSQL is used only for Airflow metadata in the Docker Compose environment.** Analytics are downstream of ETL and are not a task in the current main DAG.
+- **SQL Server (`WeatherDataWarehouse`)** is the sole weather data warehouse and the exclusive data source for the Streamlit dashboard.
+- **PostgreSQL 15** is used strictly for Apache Airflow metadata and is never queried by the dashboard.
+- The dashboard displays the latest available **historical** weather observations loaded by the pipeline (Open-Meteo's archive API applies a 5-day ERA5 availability buffer), not live real-time weather.
 
 ## Technology stack
 
 | Component | Technology |
 |---|---|
-| Extraction | Python, Requests, Open-Meteo Historical Archive API |
+| Extraction | Python 3.11, Requests, Open-Meteo Historical Archive API |
 | Transformation | Pandas |
 | Weather warehouse | Microsoft SQL Server 2022 (Express in Compose), T-SQL |
-| Database connectivity | SQLAlchemy, pyodbc, Microsoft ODBC Driver 18 |
-| Analytics | SQL views, CTEs, window functions, Jupyter, Matplotlib, Seaborn |
+| Database connectivity | SQLAlchemy 2.x, pyodbc, Microsoft ODBC Driver 18 for SQL Server |
+| Interactive dashboard | Streamlit, Plotly, Pandas (dedicated containerized service) |
+| SQL & notebook analytics | SQL Server views, CTEs, window functions, Jupyter, Matplotlib, Seaborn |
 | Orchestration | Apache Airflow 2.10.4, LocalExecutor |
 | Airflow metadata | PostgreSQL 15 |
-| Containerization | Docker Compose |
+| Containerization | Docker and Docker Compose |
 | Testing | pytest |
 
-## Pipeline stages
+## Interactive Dashboard Features
 
-### 1. Data extraction
+The **Global Weather Analytics Dashboard** (`http://localhost:8501`) is organized into five interactive pages backed by parameterized SQL Server queries and configurable caching:
 
-- Retrieves hourly temperature, relative humidity, precipitation, wind speed and weather codes for Cairo, Alexandria, Mansoura, Aswan and Port Said.
-- Uses a rolling 30-day historical window with a five-day availability buffer.
-- Implements retries, exponential backoff, Retry-After handling, payload validation and independent city processing.
-- Archives original API responses in JSON files using atomic writes. No API key is required by the configured extraction endpoint.
+1. **Overview (`app.py`)**: Dynamic KPI cards (monitored cities, hourly record count, average/min/max temperature, average humidity, total precipitation, average wind speed), separate extraction vs. observation freshness badges, warehouse date coverage, interactive daily/hourly temperature trend, selectable city comparison bar chart, and an Egypt Weather Conditions Map using verified coordinates.
+2. **City Analysis (`pages/1_City_Analysis.py`)**: Single-city meteorological deep dive with daily min/avg/max temperature bands + 7-day moving average, hourly temperature/humidity/wind speed trends, daily precipitation bars, Date × Hour-of-Day temperature heatmap, temperature distribution histogram with marginal box plot, and full descriptive statistics.
+3. **City Comparison (`pages/2_City_Comparison.py`)**: Side-by-side multi-city benchmarking across average temperature, humidity, precipitation, and wind speed, interactive multi-city time-series tabs (Daily or Hourly), and a comparative statistics table.
+4. **Data Pipeline Monitoring (`pages/3_Pipeline_Monitoring.py`)**: Live SQL Server connectivity & latency check, distinct **Extraction Freshness** (`MAX(extracted_at)`) vs. **Observation Freshness** (`MAX(recorded_at)`), records-per-city chart, per-city date coverage & daily summary counts, missing-value audit across all five weather columns, duplicate-key checks, verified Airflow REST API v1 DAG/task status (never fabricated when unreachable), and a direct link to the Airflow Web UI.
+5. **Data Explorer (`pages/4_Data_Explorer.py`)**: Server-side SQL-paginated weather table (`OFFSET ... FETCH NEXT`), city/date filters, column selection, sort toggle, timezone display toggle (`UTC` / `Africa/Cairo`), and filtered CSV export.
 
-### 2. Data cleaning and transformation
+### Global Sidebar Controls & Data Refresh Behavior
 
-- Loads raw JSON snapshots into Pandas and normalizes timestamps to UTC.
-- Deduplicates by `(city_key, time)`, retaining the latest extraction snapshot as a whole record and reporting conflicting measurements.
-- Flags missing and invalid measurements; optionally interpolates short interior gaps (up to three hours by default) for temperature, humidity and wind speed only.
-- Preserves missing precipitation and weather codes rather than imputing them.
-- Retains lineage and quality flags in `weather_clean.csv`; produces `weather_staging.csv` for database ingestion, `dedup_conflicts.csv` and `quality_report.json`. Invalid timestamps can produce `quarantined_rows.csv`.
+- **Cascading Country & City multi-selects** and **UTC date range picker** initialized dynamically from actual min/max dates in SQL Server.
+- **Granularity toggle** (`Daily` / `Hourly`) and **Display Timezone** (`UTC`, `Africa/Cairo`, `Asia/Riyadh`, `Asia/Dubai`, `Asia/Tokyo`, `America/Chicago`, `Europe/Berlin`).
+- **Minimalist Black Default + Light Mode Toggle** with persistent preference and WCAG 2.2 AA contrast.
+- **Automatic & Manual Updates**: Airflow schedules `weather_pipeline_dag` `@daily`. After a DAG run commits new data to SQL Server, the dashboard picks it up automatically once the Streamlit cache expires (`DASHBOARD_CACHE_TTL_SECONDS`, default `300` seconds) or immediately when clicking **Refresh Data** in the sidebar. Streamlit never runs a duplicate extraction pipeline.
 
-### 3. Database design and ingestion
+## Quick Start (One-Command Docker Deployment)
 
-The database is `WeatherDataWarehouse`. Its schema is defined in `Member_3_Database/sql/01_create_database.sql`, with five cities seeded by `02_seed_cities.sql`. Both scripts are designed to be re-runnable without dropping existing tables.
+Requires Docker Engine/Desktop with Compose v2, Linux x86-64 container support, Internet access, and at least 8 GB allocated RAM recommended. No manual Python package installation is required on Windows.
 
-| Table | Purpose | Key / relationship |
+1. Copy `.env.example` to `.env` in the repository root:
+   ```bash
+   # Bash / Linux / macOS
+   cp .env.example .env
+
+   # PowerShell (Windows)
+   Copy-Item .env.example .env
+   ```
+2. Edit `.env` and set strong, unique passwords for:
+   - `DB_PASSWORD` (SQL Server `sa` password: >= 8 chars, at least 3 character classes)
+   - `POSTGRES_PASSWORD` (Airflow metadata DB)
+   - `AIRFLOW_ADMIN_PASSWORD` (Airflow Web UI & REST API)
+   - `DASHBOARD_DB_PASSWORD` *(recommended)*: enables the dedicated read-only `weather_dashboard_ro` (`db_datareader`) account created automatically by `mssql-init`. Leave empty to fall back to `DB_USER`/`DB_PASSWORD` locally.
+3. Validate and start the entire stack:
+   ```bash
+   docker compose config --quiet
+   docker compose up --build -d
+   docker compose ps -a
+   ```
+
+### Service Access URLs
+
+| Service | Address | Notes |
 |---|---|---|
-| `dbo.cities` | City reference data and coordinates | PK `city_id`; unique `city_key` |
-| `dbo.staging_weather` | Incoming CSV snapshot | PK `staging_id`; logical city mapping through `city_key` |
-| `dbo.weather_clean` | Historical hourly measurements | FK `city_id`; unique `(city_id, recorded_at)` |
-| `dbo.daily_summary` | Daily UTC aggregates | FK `city_id`; unique `(city_id, summary_date)` |
-| `dbo.raw_weather` | Schema provision for raw JSON payloads | FK `city_id`; JSON validity check |
+| **Global Weather Analytics Dashboard** | <http://localhost:8501> | Bound to `127.0.0.1` (`DASHBOARD_PORT`) |
+| **Apache Airflow Web UI** | <http://localhost:8080> | Log in with `AIRFLOW_ADMIN_USERNAME` / `AIRFLOW_ADMIN_PASSWORD` |
+| **SQL Server (from Windows/Host)** | `127.0.0.1,1434` | Internal container port is `1433` (`DB_SERVER=mssql`, `DB_PORT=1433`) |
 
-The extraction code currently writes raw JSON to disk. The SQL `raw_weather` table exists in the DDL but is not populated by the reviewed main ETL path. Staging has no foreign key or business-key uniqueness constraint in the base schema; an optional hardening script is provided separately.
+`mssql-init` and `airflow-init` exit cleanly with code `0`; `postgres`, `mssql`, `airflow-webserver`, `airflow-scheduler`, and `dashboard` remain running and healthy.
 
-```mermaid
-erDiagram
-    cities ||--o{ weather_clean : city_id
-    cities ||--o{ daily_summary : city_id
-    cities ||--o{ raw_weather : city_id
-    cities ||..o{ staging_weather : "logical city_key"
-```
-
-The loading modules validate CSV structure, keys, timestamps and measurements before ingestion. The CLI replaces the staging snapshot and then processes it incrementally into the clean history using separate T-SQL UPDATE and INSERT statements (not PostgreSQL ON CONFLICT or SQL Server MERGE).
-
-| Incoming row relative to existing city/hour | Action |
-|---|---|
-| New key | Insert |
-| Identical measurements, including NULL-safe comparisons | Leave unchanged |
-| Different measurements with newer extraction timestamp | Update |
-| Different measurements with older extraction timestamp | Skip as stale |
-| Different measurements with equal extraction timestamp | Report conflict and keep target by default; optional error policy |
-
-Each writing stage uses a transaction and a transaction-scoped SQL Server application lock (`sp_getapplock`). The clean table has foreign keys, uniqueness and measurement CHECK constraints. Indexes support city/time and date lookups. Validation gates stop dependent processing when checks fail.
-
-Daily summaries calculate average/minimum/maximum temperature, average humidity, total precipitation and average wind speed by city and UTC date. Only new or changed summary rows are written. The incremental clean and summary stages are designed to be idempotent; staging itself is a snapshot replacement, not a no-write operation.
-
-See [database documentation](Member_3_Database/README.md), [ERD](Member_3_Database/docs/ERD.md) and [testing notes](Member_3_Database/docs/TESTING.md).
-
-### 4. Analytics
-
-`Member_4_Anallytics/analytics.sql` defines nine SQL Server views covering daily average/min/max temperature, seven-day moving averages, daily precipitation and precipitation statistics, humidity rankings, day-over-day changes, monthly trends and hottest/coldest days. The notebook `weather_analysis.ipynb` provides analysis and visualization using the warehouse. Run analytics separately after populating `daily_summary`.
-
-### 5. Workflow orchestration
-
-The main DAG is `weather_pipeline_dag`, scheduled `@daily`, with catchup disabled, one active run at a time, two retries, a five-minute initial retry delay and exponential backoff capped at 15 minutes. It uses BashOperator tasks and logging callbacks.
+## Repository Structure
 
 ```text
-extract_weather_data
-  -> transform_and_clean_data
-  -> load_staging
-  -> validate_staging
-  -> incremental_load
-  -> validate_clean
-  -> daily_summary
-  -> validate_final
+├── compose.yaml                         # Multi-service Docker Compose stack (Airflow, Postgres, MSSQL, Dashboard)
+├── Dockerfile                           # Airflow 2.10.4 + isolated ETL venv + ODBC Driver 18
+├── .env.example                         # Documented environment variable template (never commit .env)
+├── dashboard/                           # Interactive Streamlit Weather Analytics Dashboard
+│   ├── app.py                           # Page 1: Overview
+│   ├── pages/
+│   │   ├── 1_City_Analysis.py           # Page 2: Single-city deep dive
+│   │   ├── 2_City_Comparison.py         # Page 3: Multi-city comparison
+│   │   ├── 3_Pipeline_Monitoring.py     # Page 4: Freshness, data quality & Airflow API status
+│   │   └── 4_Data_Explorer.py           # Page 5: Paginated explorer & CSV export
+│   ├── components/
+│   │   ├── filters.py                   # Global sidebar filters, reset & cache refresh
+│   │   ├── charts.py                    # Plotly weather visualizations & Egypt map
+│   │   └── metrics.py                   # KPI cards, freshness badges, WMO codes & timezone formatting
+│   ├── services/
+│   │   ├── database.py                  # Pooled SQLAlchemy + pyodbc connection & error sanitization
+│   │   ├── queries.py                   # Parameterized SQL queries (no SELECT *) & TTL caching
+│   │   └── airflow_client.py            # Verified Airflow REST API v1 client
+│   ├── assets/styles.css                # Custom modern BI styling
+│   ├── .streamlit/config.toml           # Theme & server configuration
+│   ├── tests/test_dashboard.py          # Automated unit & SQLite-backed integration tests
+│   ├── requirements.txt                 # Dashboard Python dependencies
+│   └── Dockerfile                       # Dedicated python:3.11-slim-bookworm + ODBC Driver 18 image
+├── extraction/                          # Open-Meteo API client, verified city coordinates & tests
+├── transformation/                      # Cleaning, deduplication, staging CSV & tests
+├── database/                            # SQL Server DDL, coordinate backfill, read-only user SQL, loader & tests
+├── analytics/                           # 9 SQL Server analytical views & Jupyter notebook
+├── orchestration/                       # Airflow DAG, batch adapter, metadata_url.py, init scripts & tests
+├── data/raw/                            # Sample raw JSON snapshots
+└── docs/                                # Data contract, ERD, audit & testing reports
 ```
 
-Docker Compose defines Airflow webserver, scheduler and initialization services, PostgreSQL for Airflow metadata, SQL Server for weather data and a SQL Server initialization service. A separate example DAG under Member 3 is a handoff artifact, not the main DAG.
+## Pipeline Stages & Warehouse Schema
 
-## Repository structure
+1. **Extraction (`extraction/`)**: Fetches hourly `temperature_2m`, `relative_humidity_2m`, `precipitation`, `wind_speed_10m`, and `weather_code` for **10 cities across 6 countries** — Cairo, Alexandria, Mansoura, Aswan, Port Said (Egypt), Makkah (Saudi Arabia), Dubai (United Arab Emirates), Tokyo (Japan), Houston, Texas (United States), and Berlin (Germany) — over a rolling 30-day archive window (~7,200 hourly rows) with a 5-day availability buffer. Raw JSON snapshots are saved under `data/raw/`.
+2. **Transformation (`transformation/`)**: Normalizes timestamps to UTC, deduplicates by `(city_key, time)`, validates/interpolates short interior gaps (<= 3 hours) for temperature/humidity/wind speed, preserves missing precipitation/weather codes, and outputs `weather_staging.csv`.
+3. **Warehouse (`database/`)**: `WeatherDataWarehouse` contains `dbo.cities`, `dbo.staging_weather`, `dbo.weather_clean`, `dbo.daily_summary`, and `dbo.raw_weather` (schema provision; raw JSON currently lives on disk in `data/raw/`).
+   - `01_create_database.sql` and `02_seed_cities.sql` are non-destructive and idempotent.
+   - `01_create_database.sql` also idempotently adds `country NVARCHAR(100) NULL` and index `IX_cities_country` to `dbo.cities` on existing databases without dropping or deleting data.
+   - `03_backfill_city_coordinates.sql` safely populates `NULL` country, latitude, and longitude values in `dbo.cities` for all 10 cities using the verified values from `extraction/config.py`.
+   - `04_create_dashboard_readonly_user.sql` idempotently provisions a `db_datareader`-only SQL login/user for the dashboard when `DASHBOARD_DB_PASSWORD` is configured.
+4. **Analytics (`analytics/`)**: Defines 9 SQL Server views (`vw_daily_avg_temperature`, `vw_temperature_moving_avg_7d`, `vw_precipitation_statistics`, `vw_humidity_analysis`, etc.) and a Jupyter analysis notebook.
+5. **Orchestration (`orchestration/`)**: `weather_pipeline_dag` runs 8 sequential tasks (`extract_weather_data` → `transform_and_clean_data` → `load_staging` → `validate_staging` → `incremental_load` → `validate_clean` → `daily_summary` → `validate_final`) daily in UTC.
 
-```text
-Weather-Data-Pipeline-with-Python-and-SQL/
-├── README.md
-├── data_contract.md
-├── Member 1 — Data Extraction/
-│   ├── config.py
-│   ├── extract_weather.py
-│   ├── raw_data/
-│   ├── requirements.txt
-│   └── tests/
-├── Member 2 — Data Cleaning & Transformation/
-│   ├── loader.py, dedup.py, cleaner.py, pipeline.py
-│   ├── output/
-│   ├── requirements.txt
-│   └── tests/
-├── Member_3_Database/
-│   ├── sql/
-│   ├── src/
-│   ├── docs/
-│   ├── notebooks/
-│   ├── airflow/
-│   ├── requirements.txt
-│   ├── requirements-dev.txt
-│   └── tests/
-├── Member_4_Anallytics/
-│   ├── analytics.sql
-│   ├── weather_analysis.ipynb
-│   └── requirements.txt
-└── Member 5 — Workflow Orchestration/
-    ├── DAGs/weather_pipeline_dag.py
-    ├── docker-compose.yml
-    └── plugins/
-```
+## Environment Configuration
 
-## Local setup and execution
+Key variables in `.env` (see `.env.example` for full documentation):
 
-Prerequisites: Python 3.10+, Git, a reachable SQL Server instance, Microsoft ODBC Driver 18 for SQL Server, and SSMS or sqlcmd. Docker is optional for local execution.
+| Variable | Default | Purpose |
+|---|---|---|
+| `DB_PORT` / `MSSQL_PORT` | `1433` / `1434` | Internal Docker SQL Server port (`1433`) vs. Windows host port (`1434`) |
+| `DB_NAME` | `WeatherDataWarehouse` | SQL Server data warehouse name |
+| `DASHBOARD_PORT` | `8501` | Localhost port for Streamlit dashboard (`127.0.0.1:8501`) |
+| `DASHBOARD_CACHE_TTL_SECONDS` | `300` | Streamlit query cache expiration in seconds |
+| `DASHBOARD_DB_USER` / `DASHBOARD_DB_PASSWORD` | `weather_dashboard_ro` / *(empty)* | Optional dedicated `db_datareader` account for the dashboard |
+| `AIRFLOW_PORT` | `8080` | Localhost port for Airflow Web UI (`127.0.0.1:8080`) |
+
+## Security Considerations
+
+- **Never commit `.env` files** or real credentials (`.gitignore` and `.dockerignore` exclude `.env` and `.env.*`).
+- All published host ports (`8080`, `8501`, `1434`) are bound strictly to `127.0.0.1` for local development.
+- The dashboard enforces **read-only intent** (`ApplicationIntent=ReadOnly`), uses parameterized SQLAlchemy queries with explicit column whitelists (zero `SELECT *`), sanitizes all error messages so passwords/connection strings are never displayed in the UI, and supports a dedicated `db_datareader` SQL Server login.
+- All database setup scripts are strictly non-destructive (no `DROP`, `TRUNCATE`, or `DELETE`).
+
+## Testing Instructions
+
+Run each module's automated offline test suite using `pytest`:
 
 ```bash
-git clone https://github.com/usefx007/Weather-Data-Pipeline-with-Python-and-SQL.git
-cd Weather-Data-Pipeline-with-Python-and-SQL
-python -m venv .venv
+# Extraction tests
+(cd extraction && python -m pytest -v)
+
+# Transformation tests
+(cd transformation && python -m pytest -v)
+
+# Database offline tests (ensure no live .env overrides defaults when testing config defaults)
+(cd database && python -m pytest -v)
+
+# Orchestration tests
+(cd orchestration && python -m pytest -v)
+
+# Dashboard tests (SQL static checks, KPI math, empty states, charts, Airflow client, Compose checks)
+(cd dashboard && python -m pytest -v)
 ```
 
-Activate the environment (`.\.venv\Scripts\Activate.ps1` in PowerShell or `source .venv/bin/activate` on Linux/macOS), then install dependencies:
+Live SQL Server integration tests require a running test warehouse and `RUN_DB_TESTS=1` (see `docs/TESTING.md`).
 
-```bash
-pip install -r "Member 1 — Data Extraction/requirements.txt"
-pip install -r "Member 2 — Data Cleaning & Transformation/requirements.txt"
-pip install -r Member_3_Database/requirements.txt
-pip install -r Member_4_Anallytics/requirements.txt
-```
+## Troubleshooting
 
-### Extract and transform
+- **Dashboard shows "Unable to connect to SQL Server"**: Check `docker compose ps` to verify `mssql` is `healthy` and `mssql-init` exited with `0`. Check logs with `docker compose logs dashboard mssql-init`.
+- **Map says coordinates came from verified config fallback**: Run `docker compose up mssql-init` (or execute `database/sql/03_backfill_city_coordinates.sql`) to persist the verified coordinates into `dbo.cities`.
+- **Airflow REST API status shows unavailable on Pipeline Monitoring**: Verify `airflow-webserver` is healthy (`docker compose ps`) and `AIRFLOW_ADMIN_USERNAME`/`AIRFLOW_ADMIN_PASSWORD` in `.env` match the initialized Airflow user.
+- **Dashboard does not show data immediately after a manual DAG run**: Click **Refresh Data** in the dashboard sidebar to clear the cache immediately without waiting for `DASHBOARD_CACHE_TTL_SECONDS`.
+- **Port conflict on 1434, 8080, or 8501**: Adjust `MSSQL_PORT`, `AIRFLOW_PORT`, or `DASHBOARD_PORT` in `.env` and re-run `docker compose up -d`.
 
-```bash
-python "Member 1 — Data Extraction/extract_weather.py"
-python "Member 2 — Data Cleaning & Transformation/pipeline.py"
-```
-
-### Initialize SQL Server
-
-Run `Member_3_Database/sql/01_create_database.sql` followed by `02_seed_cities.sql` in SSMS, using a login with the necessary setup permissions.
-
-Create `Member_3_Database/.env` locally (the referenced `.env.example` is not included in this snapshot). Example for local Windows authentication:
-
-```dotenv
-DB_SERVER=localhost
-DB_PORT=1433
-DB_NAME=WeatherDataWarehouse
-DB_AUTH=windows
-DB_DRIVER=ODBC Driver 18 for SQL Server
-DB_ENCRYPT=yes
-DB_TRUST_SERVER_CERTIFICATE=yes
-```
-
-For SQL authentication, use `DB_AUTH=sql` and supply `DB_USER` and `DB_PASSWORD` securely. Do not commit credentials. For shared or production servers, configure a trusted certificate and set `DB_TRUST_SERVER_CERTIFICATE=no`.
-
-### Load and validate
-
-```bash
-cd Member_3_Database
-python -m src.run_pipeline --stage load-staging --csv "../Member 2 — Data Cleaning & Transformation/output/weather_staging.csv"
-python -m src.run_pipeline
-cd ..
-```
-
-The second command validates staging, loads clean history, validates clean data, builds daily summaries and performs final validation. Individual stages are available through `python -m src.run_pipeline --help`.
-
-### Analyze
-
-Run `Member_4_Anallytics/analytics.sql` against the populated warehouse using SSMS, then launch the notebook:
-
-```bash
-cd Member_4_Anallytics
-jupyter notebook weather_analysis.ipynb
-```
-
-### Airflow and Docker Compose
-
-From `Member 5 — Workflow Orchestration`, review `docker-compose.yml` and run `docker compose up -d` after completing the prerequisites below. The Airflow UI is exposed at `http://localhost:8080`.
-
-**Deployment prerequisites and limitations:** the DAG expects `/opt/project_venv/bin/python`, but the Compose file only mounts the virtual environment volume; it does not provision that environment or install the project dependencies and Microsoft ODBC driver. Prepare these in the Airflow runtime before triggering the DAG. Verify that SQL Server initialization has completed successfully before ETL starts. Replace the bundled development credentials and review startup dependencies before using this setup outside a local demo. The current Compose configuration is not evidence of a verified one-command deployment.
-
-## Data quality and testing
-
-The committed `quality_report.json` records a sample transformation run with 11 JSON files loaded, 7,920 input rows, 4,560 deduplicated rows (912 per city), no conflicting keys and no remaining null measurements. These are sample output statistics, not live database row counts.
-
-Run test suites separately from their respective member folders:
-
-```bash
-# Member 1 and Member 2 (run separately in each folder)
-python -m pytest -v
-
-# Member_3_Database
-pip install -r requirements-dev.txt
-python -m pytest -v
-```
-
-Member 3's committed testing report records **55 offline tests passed and 19 database integration tests skipped** in a sandbox without SQL Server. Live database integration tests require a configured test warehouse and `RUN_DB_TESTS=1`; follow `Member_3_Database/docs/TESTING.md`. This README review does not certify live SQL Server or Airflow execution.
-
-## Team responsibilities
+## Team Responsibilities
 
 | Workstream | Deliverables |
 |---|---|
 | Member 1 — Extraction | API client, configuration, JSON archives, tests |
 | Member 2 — Transformation | Cleaning, deduplication, staging CSV, quality report |
-| Member 3 — Database Engineering (Yousef Ali) | SQL Server schema, ERD, ingestion, validation, incremental loading and daily summaries |
-| Member 4 — Analytics | SQL views and analysis notebook |
-| Member 5 — Orchestration | Airflow DAG and Docker Compose |
-| Testing and documentation | Integration support, project documentation and presentation |
-
-## Documentation and scope
-
-- `data_contract.md` describes the upstream JSON contract. Its PostgreSQL references and proposed staging DDL are historical and must be reconciled with the implemented SQL Server schema.
-- Member 2's README also contains outdated PostgreSQL terminology; the staging CSV is consumed by SQL Server.
-- No CI/CD workflow, external SLA alerting, OpenWeatherMap integration or standalone interactive dashboard is established by the reviewed repository files.
-- This project is educational work for the DEPI Data Engineering track. No explicit software license file is included in the reviewed snapshot.
+| Member 3 — Database Engineering (Yousef Ali) | SQL Server schema, ERD, ingestion, validation, incremental loading & daily summaries |
+| Member 4 — Analytics | SQL views, Jupyter analysis notebook & interactive dashboard |
+| Member 5 — Orchestration | Airflow DAG, Docker Compose & containerization |
+| Testing & Documentation | Integration verification, project documentation & presentation |

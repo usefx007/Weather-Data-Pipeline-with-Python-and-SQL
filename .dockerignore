@@ -1,0 +1,12 @@
+.git
+.env
+.env.*
+**/.env
+**/.env.*
+**/__pycache__
+**/.pytest_cache
+**/.venv
+**/logs
+**/.ipynb_checkpoints
+data
+*.zip

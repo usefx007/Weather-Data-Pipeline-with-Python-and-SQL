@@ -1,0 +1,7 @@
+streamlit>=1.38.0,<2.0.0
+plotly>=5.22.0,<7.0.0
+pandas>=2.1.0,<3.0.0
+SQLAlchemy>=2.0.25,<3.0.0
+pyodbc>=5.1.0,<6.0.0
+python-dotenv>=1.0.0,<2.0.0
+requests>=2.31.0,<3.0.0
